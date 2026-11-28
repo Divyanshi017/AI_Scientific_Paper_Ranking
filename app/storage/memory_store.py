@@ -9,6 +9,7 @@ _lock = RLock()
 papers_by_id = {}
 search_history = []
 view_events = []
+pdf_by_session = {}  # session_id -> uploaded PDF (text + identified paper)
 
 # Anonymized id for the current browser session ("me").
 _current_viewer_id: str | None = None
@@ -80,6 +81,25 @@ def get_latest_search(session_id: str | None = None) -> dict | None:
             if pid in papers_by_id
         ]
         return record
+
+
+def save_pdf(session_id: str, doc: dict) -> None:
+    with _lock:
+        pdf_by_session.pop(session_id, None)
+        pdf_by_session[session_id] = doc
+        # ponytail: keep the 50 newest uploads in memory; move to blob storage for real multi-user use.
+        while len(pdf_by_session) > 50:
+            pdf_by_session.pop(next(iter(pdf_by_session)))
+
+
+def get_pdf(session_id: str) -> dict | None:
+    with _lock:
+        return pdf_by_session.get(session_id)
+
+
+def delete_pdf(session_id: str) -> bool:
+    with _lock:
+        return pdf_by_session.pop(session_id, None) is not None
 
 
 def record_view(paper_id: str) -> dict:
@@ -208,5 +228,6 @@ def clear_memory() -> None:
         papers_by_id.clear()
         search_history.clear()
         view_events.clear()
+        pdf_by_session.clear()
         global _current_viewer_id
         _current_viewer_id = None

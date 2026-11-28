@@ -8,8 +8,13 @@
   const errorEl = $("#error");
   const modeEl = $("#mode");
   const resetBtn = $("#reset");
+  const pdfPick = $("#pdf-pick");
+  const pdfClear = $("#pdf-clear");
+  const pdfFile = $("#pdf-file");
+  const MAX_PDF_BYTES = 20 * 1024 * 1024;
 
   let mode = "search";
+  let pdfName = null; // set while an uploaded PDF is the chat source
   let hasResults = false;
   let busy = false;
   // Papers from the latest search, for the cited-papers panel under each answer.
@@ -46,11 +51,13 @@
     return node;
   }
 
+  // A File/Blob body is sent raw as a PDF; anything else as JSON.
   async function api(path, body) {
+    const raw = body instanceof Blob;
     const res = await fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Session-Id": sessionId },
-      body: body ? JSON.stringify(body) : undefined,
+      headers: { "Content-Type": raw ? "application/pdf" : "application/json", "X-Session-Id": sessionId },
+      body: raw ? body : body ? JSON.stringify(body) : undefined,
     });
     let data = null;
     try { data = await res.json(); } catch { /* non-JSON error page */ }
@@ -64,18 +71,32 @@
     return data;
   }
 
+  // [field label, placeholder, button text, max length] per mode.
+  const MODES = {
+    search: ["Research question", "Ask a research question…", "Search", 500],
+    chat: ["Ask the top 5", "Ask something about the top 5 papers…", "Ask", 2000],
+    pdf: ["Ask the PDF", "Ask something about the uploaded paper…", "Ask", 2000],
+  };
+
   function setMode(next) {
     mode = next;
     modeEl.querySelectorAll("button").forEach((b) => {
       b.setAttribute("aria-checked", String(b.dataset.mode === mode));
     });
-    input.placeholder = mode === "search"
-      ? "Ask a research question…"
-      : "Ask something about the top 5 papers…";
-    $("#input-label").textContent = mode === "search" ? "Research question" : "Ask the top 5";
-    $(".send-text").textContent = mode === "search" ? "Search" : "Ask";
-    sendBtn.setAttribute("aria-label", mode === "search" ? "Search" : "Ask");
-    input.maxLength = mode === "search" ? 500 : 2000;
+    const [label, placeholder, send, max] = MODES[mode];
+    input.placeholder = placeholder;
+    $("#input-label").textContent = mode === "pdf" ? `Ask about ${pdfName}` : label;
+    $(".send-text").textContent = send;
+    sendBtn.setAttribute("aria-label", send);
+    input.maxLength = max;
+  }
+
+  // Show only the modes that have something to talk to.
+  function refreshModes() {
+    modeEl.querySelector('[data-mode="chat"]').hidden = !hasResults;
+    modeEl.querySelector('[data-mode="pdf"]').hidden = !pdfName;
+    modeEl.hidden = !hasResults && !pdfName;
+    pdfClear.hidden = !pdfName;
   }
 
   function showError(message) {
@@ -87,6 +108,8 @@
     busy = state;
     sendBtn.disabled = state;
     input.disabled = state;
+    pdfPick.disabled = state;
+    pdfClear.disabled = state;
   }
 
   function autosize() {
@@ -170,7 +193,7 @@
 
   // Escape model output, then add light formatting and clickable [S#] citations.
   function formatAnswer(text, citations) {
-    const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
     const cite = (n) => {
       const c = citations[n - 1];
       if (!c) return `<span class="cite" title="Unknown source">S${n}</span>`;
@@ -256,13 +279,13 @@
   }
 
   const STAGE_TEXT = {
-    drafting: "Drafting an answer from the top 5 papers…",
+    drafting: "Drafting a cited answer…",
     checking: "Checking facts and simplifying the wording…",
   };
 
-  // Stream /api/chat/stream (newline-delimited JSON) into `slot`; resolves when the answer is done.
-  async function streamAnswer(question, slot) {
-    const res = await fetch("/api/chat/stream", {
+  // Stream a chat endpoint (newline-delimited JSON) into `slot`; resolves when the answer is done.
+  async function streamAnswer(question, slot, endpoint = "/api/chat/stream") {
+    const res = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Session-Id": sessionId },
       body: JSON.stringify({ question }),
@@ -347,7 +370,7 @@
     knownPapers = new Map((data.all_papers || data.top_5 || []).map((p) => [p.paper_id, p]));
     topIds = new Set((data.top_5 || []).map((p) => p.paper_id));
     hasResults = true;
-    modeEl.hidden = false;
+    refreshModes();
     resetBtn.hidden = false;
     $("#chips").hidden = true;
     setMode("chat");
@@ -362,17 +385,92 @@
   async function runChat(question) {
     const turn = el("div");
     const bubble = el("div", { class: "turn-q", text: question });
-    turn.append(loadingNode("Reading the top 5 papers…"));
+    const pdf = mode === "pdf";
+    turn.append(loadingNode(pdf ? "Reading the PDF…" : "Reading the top 5 papers…"));
     thread.append(bubble, turn);
     scrollToBottom();
 
     try {
-      await streamAnswer(question, turn);
+      await streamAnswer(question, turn, pdf ? "/api/pdf/chat/stream" : undefined);
     } catch (err) {
       bubble.remove();
       turn.remove();
       input.value = question;
       showError(err.message);
+    }
+  }
+
+  // Verification card for an uploaded PDF. Built with el(), so every backend string goes in as text.
+  function renderPdfCard({ paper: p, pages }) {
+    const ok = p.status === "verified";
+    const venue = p.venue || {};
+    const issn = venue.issn && venue.issn.length ? `ISSN ${venue.issn.join(", ")}` : null;
+    const meta = [venue.name, venue.publisher, issn, p.year, p.type].filter(Boolean).join(" · ");
+    const link = (href, text) => el("a", { href, target: "_blank", rel: "noopener noreferrer", text });
+    const orcidUrl = (id) => `https://orcid.org/${encodeURIComponent(id.replace(/^https?:\/\/orcid\.org\//i, ""))}`;
+    const idx = ([name, v]) => el("span", {
+      class: `idx ${v === true ? "yes" : v === false ? "no" : "unknown"}`,
+      title: v === true ? `Indexed in ${name}` : v === false ? `Not indexed in ${name}` : "Not checked (no access)",
+      text: `${v === true ? "✓" : v === false ? "✗" : "?"} ${name}`,
+    });
+    const authors = p.authors || [];
+    const m = p.metrics || {};
+    const yearly = (x) => (x ? `${x.value}${x.year ? ` (${x.year})` : ""}` : "?");
+    const metric = (label, value, title) => el("span", { class: `idx${value === "?" ? " unknown" : ""}`, title, text: `${label} ${value}` });
+
+    return el("div", {},
+      el("p", { class: "turn-label", text: `Uploaded paper · ${pages} page${pages === 1 ? "" : "s"}` }),
+      el("article", { class: "answer pdf-card" },
+        el("div", { class: "pdf-head" },
+          el("span", { class: `badge ${ok ? "ok" : "warn"}`, text: ok ? "Verified" : "Unverified" }),
+          !ok && p.reason ? el("span", { text: p.reason }) : null),
+        p.title ? el("h2", { class: "pdf-title", text: p.title }) : null,
+        meta ? el("div", { class: "pdf-meta", text: meta }) : null,
+        p.doi ? el("div", { class: "pdf-doi" }, "DOI ", link(`https://doi.org/${encodeURI(p.doi)}`, p.doi)) : null,
+        authors.length ? el("ul", { class: "pdf-authors" }, ...authors.map((a) => el("li", {},
+          a.name,
+          a.orcid ? link(orcidUrl(a.orcid), "ORCID") : null,
+          a.affiliations && a.affiliations.length ? el("small", { text: a.affiliations.join("; ") }) : null))) : null,
+        el("div", { class: "idx-row" }, ...Object.entries(p.indexing || {}).map(idx)),
+        p.metrics && p.venue ? el("div", { class: "idx-row" },
+          metric("Impact factor (JIF)", yearly(m.jif), "Official Clarivate Journal Impact Factor (needs Clarivate Journals API access)"),
+          metric("2-yr impact", m.two_year_mean_citedness != null ? m.two_year_mean_citedness.toFixed(2) : "?",
+            "OpenAlex 2-year mean citedness: the impact-factor formula computed on OpenAlex citation data"),
+          metric("CiteScore", yearly(m.citescore), "Scopus CiteScore (needs a Scopus API key)"),
+          metric("SJR", yearly(m.sjr), "SCImago Journal Rank, via Scopus (needs a Scopus API key)"),
+          metric("h-index", m.h_index ?? "?", "Journal h-index (OpenAlex)")) : null,
+        el("div", { class: "pdf-note", text: `${p.checked_at ? `Checked on ${p.checked_at}${p.source ? ` via ${p.source}` : ""}. ` : ""}'?' means not checked (no access).` })));
+  }
+
+  async function uploadPdf(file) {
+    if (busy) return;
+    if (file.type !== "application/pdf" && !/\.pdf$/i.test(file.name)) return showError("Choose a PDF file.");
+    if (file.size > MAX_PDF_BYTES) return showError("That PDF is over 20 MB. Choose a smaller file.");
+
+    showError("");
+    main.classList.remove("is-empty");
+    setBusy(true);
+    const bubble = el("div", { class: "turn-q", text: file.name });
+    const turn = el("div", {}, loadingNode("Reading the PDF and checking where it was published…"));
+    thread.append(bubble, turn);
+    scrollToBottom();
+    try {
+      const data = await api("/api/pdf", file);
+      turn.replaceChildren(renderPdfCard(data));
+      pdfName = file.name;
+      refreshModes();
+      resetBtn.hidden = false;
+      setMode("pdf");
+    } catch (err) {
+      bubble.remove();
+      turn.remove();
+      showError(err.message);
+    } finally {
+      if (!thread.children.length) main.classList.add("is-empty");
+      pdfFile.value = "";
+      setBusy(false);
+      input.focus();
+      scrollToBottom();
     }
   }
 
@@ -422,13 +520,28 @@
     input.focus();
   });
 
+  pdfPick.addEventListener("click", () => pdfFile.click());
+  pdfFile.addEventListener("change", () => { if (pdfFile.files[0]) uploadPdf(pdfFile.files[0]); });
+  // Drop the PDF on the server too (its text is no longer kept for this session).
+  const forgetPdf = () => fetch("/api/pdf", { method: "DELETE", headers: { "X-Session-Id": sessionId } }).catch(() => {});
+
+  pdfClear.addEventListener("click", () => {
+    forgetPdf();
+    pdfName = null;
+    refreshModes();
+    if (mode === "pdf") setMode(hasResults ? "chat" : "search");
+    input.focus();
+  });
+
   resetBtn.addEventListener("click", () => {
     thread.replaceChildren();
     main.classList.add("is-empty");
     hasResults = false;
+    if (pdfName) forgetPdf();
+    pdfName = null;
     knownPapers = new Map();
     topIds = new Set();
-    modeEl.hidden = true;
+    refreshModes();
     resetBtn.hidden = true;
     $("#chips").hidden = false;
     input.value = "";

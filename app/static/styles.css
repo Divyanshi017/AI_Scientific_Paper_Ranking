@@ -132,8 +132,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
   box-shadow: var(--shadow);
 }
-.composer-top:has(.mode[hidden]) { display: none; }
-.composer-top { margin: 0 0 8px 2px; }
+.composer-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 8px 2px; }
+.pdf-actions { display: flex; gap: 6px; margin-left: auto; }
+.chip:disabled { opacity: .5; cursor: default; }
 
 .field-row { display: flex; align-items: stretch; gap: 8px; }
 .field {
@@ -305,6 +306,21 @@ button { font: inherit; color: inherit; cursor: pointer; }
   color: var(--muted); font-size: 13px; margin: 2px 0 0;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
+
+/* Uploaded PDF: verification card */
+.pdf-card { display: grid; gap: 8px; }
+.pdf-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); }
+.pdf-title { font-size: 16px; font-weight: 600; line-height: 1.4; margin: 0; }
+.pdf-meta, .pdf-note { color: var(--faint); font-size: 12.5px; }
+.pdf-card a { text-decoration-color: var(--accent); text-underline-offset: 3px; }
+.pdf-doi { font-size: 13px; }
+.pdf-authors { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; font-size: 13.5px; }
+.pdf-authors a { margin-left: 6px; font-size: 11.5px; color: var(--accent-strong); }
+.pdf-authors small { display: block; color: var(--faint); font-size: 12px; }
+.idx-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.idx { border-radius: 999px; padding: 2px 9px; font-size: 12px; font-weight: 500; background: var(--surface-2); color: var(--muted); }
+.idx.yes { background: var(--ok-soft); color: var(--ok); }
+.idx.no { color: var(--danger); }
 
 @media (max-width: 560px) {
   body { padding: 8px; }

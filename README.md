@@ -22,6 +22,27 @@ A Python-only FastAPI app with a minimal built-in web UI (served at `/`): Tavily
 - Track paper-link opens and display overall popularity analytics.
 - Search sessions are isolated: `POST /api/search` accepts an optional `X-Session-Id` header; RAG reads only the caller's last search.
 
+## Verify a paper PDF
+
+Upload a published paper's PDF to see where it was published and ask questions about it.
+
+- The DOI is read from the PDF metadata (including XMP) and pages 1–2 (cover sheets push it to page 2), never from the reference list. Without a usable DOI, the title is searched.
+- Paper details (title, authors with ORCID and affiliations, journal or conference, ISSN, publisher, year) come from [OpenAlex](https://openalex.org), or from [Crossref](https://www.crossref.org) when OpenAlex has no record (very new papers, some regional journals). A record is accepted only if its registered title is printed on the PDF's first pages; a title-search match also needs an author's surname there. Otherwise the paper is shown as **Unverified**, with no guessed details.
+- Indexing: DOAJ and PubMed come from OpenAlex. IEEE Xplore is detected from the publisher or the `10.1109/` DOI prefix. Scopus (with coverage years) needs `SCOPUS_API_KEY`; Web of Science needs `WOS_STARTER_API_KEY`. A "?" always means not checked, never "no".
+- Journal metrics: **2-yr impact** is OpenAlex's 2-year mean citedness, the impact-factor formula on OpenAlex citation data (free, always shown for journals). **h-index** is from OpenAlex. **CiteScore** and **SJR** need `SCOPUS_API_KEY`. The official Clarivate **Journal Impact Factor (JIF)** needs `WOS_JOURNALS_API_KEY`. Preprint repositories such as arXiv get no journal metrics.
+- Scanned PDFs: pages with no text layer are OCR'd (first 10 pages, roughly 10–30 s per page on a CPU) when the optional OCR packages are installed (`requirements-ocr.txt`; too large for Vercel). Tables are extracted with pdfplumber and given to the Q&A as rows.
+- Questions about the PDF use the same two-pass grounded answer as web search. The passages are chosen by keyword and meaning together (reference list removed, the abstract always included, and the text right after the best hit kept so lists stay whole). Partial answers say what the paper does not cover.
+- **Clear PDF** deletes the PDF from the server too (`DELETE /api/pdf`).
+- Limits: uploads are capped at 20 MB, but Vercel caps request bodies at about 4.5 MB. Uploaded PDFs live in process memory (the 50 newest), like the rest of the app's data. Figures (images) and equations are not interpreted; figure captions are.
+
+API: `POST /api/pdf` with the raw PDF as the body (`Content-Type: application/pdf`, `X-Session-Id` header), then `POST /api/pdf/chat/stream` with `{"question": "..."}`, and `DELETE /api/pdf` to forget it.
+
+### Getting the optional keys
+
+- `SCOPUS_API_KEY`: create a key at the [Elsevier Developer Portal](https://dev.elsevier.com) with your institutional email. Off campus, your library may need to give you an institutional token.
+- `WOS_STARTER_API_KEY`: subscribe to the free plan of the [Web of Science Starter API](https://developer.clarivate.com/apis/wos-starter) (students and academics, institutional email, about 50 requests a day).
+- `WOS_JOURNALS_API_KEY`: request the [Web of Science Journals API](https://developer.clarivate.com/apis/wos-journal). Clarivate approves it, usually through your university's Journal Citation Reports subscription; ask your library.
+
 ## Important limitations
 
 1. Tavily is a web discovery service. The scholarly filter is strict but not infallible; retrieved papers still need verification at the source.
