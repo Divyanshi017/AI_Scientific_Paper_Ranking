@@ -73,28 +73,3 @@ Optional OCR for scanned PDFs:
 pip install -r requirements-ocr.txt
 pip install --no-deps rapidocr_onnxruntime==1.4.4
 ```
-
-Run tests with:
-
-```powershell
-python -m pytest tests
-```
-
-## Deploy to Vercel
-
-1. Push this project to a GitHub repository.
-2. Import that repository into Vercel.
-3. Add `GROQ_API_KEY` (and any optional keys) under Project Settings -> Environment Variables.
-4. Deploy. Vercel's Python runtime detects the FastAPI ASGI app exported as `app` from `app/main.py`.
-5. Test `/api/health` and `/docs`, then upload a PDF under 4.5 MB.
-
-Do not commit `.env`.
-
-## API endpoints
-
-All requests take an `X-Session-Id` header; each session has its own PDF.
-
-- `GET /api/health`
-- `POST /api/pdf` with the raw PDF as the body (`Content-Type: application/pdf`) — returns `session_id`, `pages` and `paper` (where it was published)
-- `POST /api/pdf/chat/stream` with `{"question": "..."}` — newline-delimited JSON events: `meta`, `status` (drafting/checking), `delta` text, then `done` with the full result or `error`
-- `DELETE /api/pdf` — forget the uploaded PDF
