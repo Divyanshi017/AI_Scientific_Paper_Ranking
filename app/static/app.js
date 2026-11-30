@@ -6,29 +6,17 @@
   const input = $("#input");
   const sendBtn = $("#send");
   const errorEl = $("#error");
-  const modeEl = $("#mode");
   const resetBtn = $("#reset");
+  const pdfPick = $("#pdf-pick");
+  const pdfClear = $("#pdf-clear");
+  const pdfFile = $("#pdf-file");
+  const MAX_PDF_BYTES = 20 * 1024 * 1024;
 
-  let mode = "search";
-  let hasResults = false;
+  let pdfName = null; // set while an uploaded PDF is loaded on the server
   let busy = false;
-  // Papers from the latest search, for the cited-papers panel under each answer.
-  let knownPapers = new Map();
-  let topIds = new Set();
 
-  // One session id per browser tab, so /api/chat reads this tab's last search.
-  const sessionId = (() => {
-    const key = "pa_session";
-    try {
-      const existing = sessionStorage.getItem(key);
-      if (existing) return existing;
-      const fresh = crypto.randomUUID().replace(/-/g, "");
-      sessionStorage.setItem(key, fresh);
-      return fresh;
-    } catch {
-      return Math.random().toString(16).slice(2) + Date.now().toString(16);
-    }
-  })();
+  // One session id per page load: a refresh starts a new session, so the old PDF is never reused.
+  const sessionId = crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : Math.random().toString(16).slice(2) + Date.now().toString(16);
 
   function el(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
@@ -46,11 +34,12 @@
     return node;
   }
 
+  // POST a File/Blob as a raw PDF body.
   async function api(path, body) {
     const res = await fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Session-Id": sessionId },
-      body: body ? JSON.stringify(body) : undefined,
+      headers: { "Content-Type": "application/pdf", "X-Session-Id": sessionId },
+      body,
     });
     let data = null;
     try { data = await res.json(); } catch { /* non-JSON error page */ }
@@ -64,18 +53,15 @@
     return data;
   }
 
-  function setMode(next) {
-    mode = next;
-    modeEl.querySelectorAll("button").forEach((b) => {
-      b.setAttribute("aria-checked", String(b.dataset.mode === mode));
-    });
-    input.placeholder = mode === "search"
-      ? "Ask a research question…"
-      : "Ask something about the top 5 papers…";
-    $("#input-label").textContent = mode === "search" ? "Research question" : "Ask the top 5";
-    $(".send-text").textContent = mode === "search" ? "Search" : "Ask";
-    sendBtn.setAttribute("aria-label", mode === "search" ? "Search" : "Ask");
-    input.maxLength = mode === "search" ? 500 : 2000;
+  // The question box only works once a PDF is loaded; until then the main button uploads one.
+  function refresh() {
+    input.disabled = busy || !pdfName;
+    sendBtn.disabled = pdfPick.disabled = pdfClear.disabled = busy;
+    pdfPick.hidden = pdfClear.hidden = $("#chips").hidden = !pdfName;
+    $(".send-text").textContent = pdfName ? "Ask" : "Upload PDF";
+    sendBtn.setAttribute("aria-label", pdfName ? "Ask" : "Upload a paper PDF");
+    $("#input-label").textContent = pdfName ? `Ask about ${pdfName}` : "Ask the paper";
+    input.placeholder = pdfName ? "Ask something about the uploaded paper…" : "Upload a paper PDF to start…";
   }
 
   function showError(message) {
@@ -85,8 +71,7 @@
 
   function setBusy(state) {
     busy = state;
-    sendBtn.disabled = state;
-    input.disabled = state;
+    refresh();
   }
 
   function autosize() {
@@ -104,83 +89,13 @@
       text);
   }
 
-  function recordView(paperId) {
-    fetch(`/api/papers/${encodeURIComponent(paperId)}/view`, {
-      method: "POST",
-      headers: { "X-Session-Id": sessionId },
-      keepalive: true,
-    }).catch(() => {});
-  }
-
-  function paperLink(paper, className) {
-    return el("a", {
-      class: className,
-      href: paper.url,
-      target: "_blank",
-      rel: "noopener noreferrer",
-      onclick: () => recordView(paper.paper_id),
-      text: paper.title,
-    });
-  }
-
-  function metaLine(paper) {
-    const authors = /^not identified/i.test(paper.authors || "") ? null : paper.authors;
-    const parts = [paper.domain, paper.year, authors].filter(Boolean);
-    return parts.join(" · ");
-  }
-
-  function scoreTitle(paper) {
-    const f = (n) => (typeof n === "number" ? n.toFixed(2) : "–");
-    return `Semantic ${f(paper.embedding_score)} · BM25 ${f(paper.bm25_score)} · Tavily ${f(paper.tavily_score)}`;
-  }
-
-  function renderPaperCard(paper, index) {
-    return el("article", { class: "paper" },
-      el("div", { class: "paper-rank", text: index + 1 }),
-      paperLink(paper, "paper-title"),
-      el("span", { class: "score", title: scoreTitle(paper), text: (paper.ranking_score ?? 0).toFixed(2) }),
-      metaLine(paper) ? el("div", { class: "paper-meta", text: metaLine(paper) }) : null,
-      paper.abstract ? el("p", { class: "paper-abstract", text: paper.abstract }) : null,
-    );
-  }
-
-  function renderResults(data) {
-    const wrap = el("div");
-    (data.fetch_warnings || []).forEach((w) => wrap.append(el("div", { class: "notice", text: w })));
-
-    wrap.append(el("p", { class: "turn-label", text: "Top 5 papers" }));
-    const cards = el("div", { class: "papers" });
-    data.top_5.forEach((p, i) => cards.append(renderPaperCard(p, i)));
-    wrap.append(cards);
-
-    const all = data.all_papers || [];
-    if (all.length) {
-      const list = el("ol", { class: "paper-list" });
-      all.forEach((p) => list.append(el("li", {},
-        el("span", { class: "n", text: p.rank }),
-        paperLink(p),
-        el("span", { class: "s", title: scoreTitle(p), text: (p.ranking_score ?? 0).toFixed(2) }),
-      )));
-      wrap.append(el("details", { class: "all-papers" },
-        el("summary", { text: `All ${data.total_retrieved || all.length} ranked papers` }),
-        list));
-    }
-    return wrap;
-  }
-
-  // Escape model output, then add light formatting and clickable [S#] citations.
-  function formatAnswer(text, citations) {
-    const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-    const cite = (n) => {
-      const c = citations[n - 1];
-      if (!c) return `<span class="cite" title="Unknown source">S${n}</span>`;
-      return `<a class="cite" href="${esc(c.url)}" target="_blank" rel="noopener noreferrer" data-paper="${esc(c.paper_id)}" title="${esc(c.title)}">S${n}</a>`;
-    };
-    const inline = (line) => esc(line)
+  // Escape model output and add light formatting. The model still marks each claim with [S#] (the fact-check
+  // and the citation audit use them), but the reader only needs the answer, so the markers are dropped here.
+  function formatAnswer(text) {
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+    const inline = (line) => esc(line.replace(/\s*[\[【](?:S\d+\s*[,，;–-]?\s*)+[\]】]/g, ""))
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(/(^|[^*\w])\*([^*\n]+?)\*(?![*\w])/g, "$1<em>$2</em>")
-      .replace(/[\[【]((?:S\d+\s*[,，]?\s*)+)[\]】]/g, (_, group) =>
-        group.match(/\d+/g).map((n) => cite(Number(n))).join(""));
+      .replace(/(^|[^*\w])\*([^*\n]+?)\*(?![*\w])/g, "$1<em>$2</em>");
 
     const blocks = [];
     let list = null;
@@ -201,68 +116,32 @@
   }
 
   function renderAnswer(data) {
-    const citations = data.citations || data.sources || [];
     const box = el("div", { class: "answer" });
     const body = el("div");
-    body.innerHTML = formatAnswer(data.answer || "", citations);
-    body.querySelectorAll("a.cite").forEach((a) => a.addEventListener("click", () => recordView(a.dataset.paper)));
+    body.innerHTML = formatAnswer(data.answer || "");
     box.append(body);
 
     const foot = el("div", { class: "answer-foot" });
     if (data.abstains) foot.append(el("span", { class: "badge warn", text: "Not enough evidence" }));
-    else if (data.verified) foot.append(el("span", { class: "badge ok", text: "Citations checked" }));
-    else foot.append(el("span", { class: "badge warn", text: "Check citations" }));
+    else if (data.verified) foot.append(el("span", { class: "badge ok", text: "Checked against the PDF" }));
+    else foot.append(el("span", { class: "badge warn", text: "Some claims may not be in the PDF" }));
     foot.append(el("span", { text: `${data.retrieved_passages || 0} passages · fact-checked` }));
     if (data.writing_standard) {
       foot.append(el("span", { title: "Written in ASD-STE100 Simplified Technical English", text: `· ${data.writing_standard}` }));
     }
     box.append(foot);
 
-    if (!data.abstains) {
-      const panel = renderCitedPapers(citations, data.used_citations || []);
-      if (panel) box.append(panel);
-    }
     return box;
   }
 
-  // One entry per cited paper (several passages often come from the same paper).
-  function renderCitedPapers(citations, usedCitations) {
-    const byPaper = new Map();
-    [...new Set(usedCitations)].sort((a, b) => a - b).forEach((n) => {
-      const c = citations[n - 1];
-      if (!c) return;
-      const entry = byPaper.get(c.paper_id) || { citation: c, labels: [] };
-      entry.labels.push(`S${n}`);
-      byPaper.set(c.paper_id, entry);
-    });
-    if (!byPaper.size) return null;
-
-    const list = el("ol", { class: "cited-list" });
-    for (const [id, { citation, labels }] of byPaper) {
-      const known = knownPapers.get(id);
-      const paper = known ? { ...known, title: known.title || citation.title, url: known.url || citation.url } : citation;
-      const meta = known ? metaLine(known) : "";
-      const abstract = topIds.has(id) ? known.abstract : "";
-      list.append(el("li", { class: "cited-item" },
-        el("div", { class: "cited-labels" }, ...labels.map((l) => el("span", { class: "cite", text: l }))),
-        paperLink(paper, "cited-title"),
-        meta ? el("div", { class: "cited-meta", text: meta }) : null,
-        abstract ? el("p", { class: "cited-abstract", text: abstract }) : null,
-      ));
-    }
-    return el("details", { class: "cited" },
-      el("summary", {}, `View cited papers (${byPaper.size})`),
-      list);
-  }
-
   const STAGE_TEXT = {
-    drafting: "Drafting an answer from the top 5 papers…",
+    drafting: "Drafting an answer from the PDF…",
     checking: "Checking facts and simplifying the wording…",
   };
 
-  // Stream /api/chat/stream (newline-delimited JSON) into `slot`; resolves when the answer is done.
+  // Stream the PDF chat (newline-delimited JSON) into `slot`; resolves when the answer is done.
   async function streamAnswer(question, slot) {
-    const res = await fetch("/api/chat/stream", {
+    const res = await fetch("/api/pdf/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Session-Id": sessionId },
       body: JSON.stringify({ question }),
@@ -273,19 +152,16 @@
       throw new Error(Array.isArray(detail) ? detail.map((d) => d.msg).join("; ") : detail || `Request failed (${res.status})`);
     }
 
-    let citations = [];
     let text = "";
     let body = null;
     let frame = 0;
     const paint = () => {
       frame = 0;
-      body.innerHTML = formatAnswer(text, citations);
+      body.innerHTML = formatAnswer(text);
     };
 
     const handle = (event) => {
-      if (event.type === "meta") {
-        citations = event.citations || [];
-      } else if (event.type === "status") {
+      if (event.type === "status") {
         slot.replaceChildren(loadingNode(STAGE_TEXT[event.stage] || "Working…"));
       } else if (event.type === "delta") {
         if (!body) {
@@ -323,46 +199,10 @@
     throw new Error("The answer stream ended early. Try again.");
   }
 
-  async function runSearch(question) {
-    const turn = el("div");
-    const bubble = el("div", { class: "turn-q", text: question });
-    turn.append(loadingNode("Searching scholarly sources and ranking papers… this can take a little while."));
-    thread.append(bubble, turn);
-    scrollToBottom();
-
-    let data;
-    try {
-      data = await api("/api/search", { question });
-    } catch (err) {
-      bubble.remove();
-      turn.remove();
-      input.value = question;
-      showError(err.message);
-      return;
-    }
-
-    // Answer slot sits above the papers, so the answer reads first once it arrives.
-    const answerSlot = el("div", { class: "answer-slot" }, loadingNode("Reading the top 5 papers…"));
-    turn.replaceChildren(answerSlot, renderResults(data));
-    knownPapers = new Map((data.all_papers || data.top_5 || []).map((p) => [p.paper_id, p]));
-    topIds = new Set((data.top_5 || []).map((p) => p.paper_id));
-    hasResults = true;
-    modeEl.hidden = false;
-    resetBtn.hidden = false;
-    $("#chips").hidden = true;
-    setMode("chat");
-
-    try {
-      await streamAnswer(question, answerSlot);
-    } catch (err) {
-      answerSlot.replaceChildren(el("div", { class: "notice", text: `Couldn't answer from these papers: ${err.message}` }));
-    }
-  }
-
   async function runChat(question) {
     const turn = el("div");
     const bubble = el("div", { class: "turn-q", text: question });
-    turn.append(loadingNode("Reading the top 5 papers…"));
+    turn.append(loadingNode("Reading the PDF…"));
     thread.append(bubble, turn);
     scrollToBottom();
 
@@ -373,18 +213,110 @@
       turn.remove();
       input.value = question;
       showError(err.message);
+      // The server lost this PDF (restart, or another serverless instance): stop offering to ask about it.
+      if (err.message === "Upload a PDF first.") {
+        pdfName = null;
+        showError("The server no longer has this PDF (it may have restarted). Upload it again.");
+      }
+    }
+  }
+
+  // Verification card for an uploaded PDF. Built with el(), so every backend string goes in as text.
+  function renderPdfCard({ paper: p, pages }) {
+    const ok = p.status === "verified";
+    const venue = p.venue || {};
+    const issn = venue.issn && venue.issn.length ? `ISSN ${venue.issn.join(", ")}` : null;
+    const meta = [venue.publisher, issn, p.year, p.type].filter(Boolean).join(" · ");
+    // OpenAlex sometimes stores a venue name all in lowercase ("neural information processing systems").
+    const venueName = venue.name && venue.name === venue.name.toLowerCase() ? venue.name.replace(/\b\w/g, (c) => c.toUpperCase()) : venue.name;
+    const venueKind = venue.type ? venue.type[0].toUpperCase() + venue.type.slice(1) : "Venue";
+    const link = (href, text) => el("a", { href, target: "_blank", rel: "noopener noreferrer", text });
+    const orcidUrl = (id) => `https://orcid.org/${encodeURIComponent(id.replace(/^https?:\/\/orcid\.org\//i, ""))}`;
+    const idx = ([name, v]) => el("span", {
+      class: `idx ${v === true ? "yes" : v === false ? "no" : "unknown"}`,
+      title: v === true ? `Indexed in ${name}` : v === false ? `Not indexed in ${name}` : "Not known (the lookup failed or returned nothing)",
+      text: `${v === true ? "✓" : v === false ? "✗" : "?"} ${name}`,
+    });
+    const authors = p.authors || [];
+    const author = (a) => el("li", {},
+      a.name,
+      a.orcid ? link(orcidUrl(a.orcid), "ORCID") : null,
+      a.affiliations && a.affiliations.length ? el("small", { text: a.affiliations.join("; ") }) : null);
+    const m = p.metrics || {};
+    const yearly = (x) => (x ? `${x.value}${x.year ? ` (${x.year})` : ""}` : "?");
+    const metric = (label, value, title) => el("span", { class: `idx${value === "?" ? " unknown" : ""}`, title, text: `${label} ${value}` });
+
+    return el("div", {},
+      el("p", { class: "turn-label", text: `Uploaded paper · ${pages} page${pages === 1 ? "" : "s"}` }),
+      el("article", { class: "answer pdf-card" },
+        el("div", { class: "pdf-head" },
+          el("span", { class: `badge ${ok ? "ok" : "warn"}`, text: ok ? "Verified" : "Unverified" }),
+          !ok && p.reason ? el("span", { text: p.reason }) : null),
+        p.title ? el("h2", { class: "pdf-title", text: p.title }) : null,
+        venueName ? el("div", { class: "pdf-venue" },
+          el("span", { class: "pdf-venue-label", text: `Published in · ${venueKind}` }),
+          el("strong", { text: venueName })) : null,
+        meta ? el("div", { class: "pdf-meta", text: meta }) : null,
+        p.doi ? el("div", { class: "pdf-doi" }, "DOI ", link(`https://doi.org/${encodeURI(p.doi)}`, p.doi)) : null,
+        authors.length ? el("ul", { class: "pdf-authors" }, ...authors.slice(0, 10).map(author)) : null,
+        // Big collaborations list hundreds of names: show 10, the rest on request.
+        authors.length > 10 ? el("details", { class: "pdf-more" },
+          el("summary", { text: `Show all ${authors.length} authors` }),
+          el("ul", { class: "pdf-authors" }, ...authors.slice(10).map(author))) : null,
+        el("div", { class: "idx-row" }, ...Object.entries(p.indexing || {}).map(idx)),
+        p.metrics && p.venue ? el("div", { class: "idx-row" },
+          metric("2-yr impact", m.two_year_mean_citedness != null ? m.two_year_mean_citedness.toFixed(2) : "?",
+            "OpenAlex 2-year mean citedness: the impact-factor formula computed on OpenAlex citation data"),
+          metric("CiteScore", yearly(m.citescore), "Scopus CiteScore"),
+          metric("SJR", yearly(m.sjr), "SJR journal rank, from Scopus"),
+          metric("h-index", m.h_index ?? "?", "Journal h-index (OpenAlex)")) : null,
+        el("div", { class: "pdf-note", text: `${p.checked_at ? `Checked on ${p.checked_at}${p.source ? ` via ${p.source}` : ""}. ` : ""}'?' means not known.` })));
+  }
+
+  async function uploadPdf(file) {
+    if (busy) return;
+    if (file.type !== "application/pdf" && !/\.pdf$/i.test(file.name)) return showError("Choose a PDF file.");
+    if (file.size > MAX_PDF_BYTES) return showError("That PDF is over 20 MB. Choose a smaller file.");
+
+    showError("");
+    main.classList.remove("is-empty");
+    setBusy(true);
+    // A file chip (icon, name, size), so the upload doesn't read like a typed question.
+    const icon = el("span", { class: "file-icon", "aria-hidden": "true" });
+    icon.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22"><path d="M7 2.5h7l5 5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V4A1.5 1.5 0 0 1 6.5 2.5zM14 2.5V8h5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><text x="12" y="17.5" text-anchor="middle" font-size="6" font-weight="700" fill="currentColor" font-family="sans-serif">PDF</text></svg>';
+    const bubble = el("div", { class: "turn-q turn-file" }, icon,
+      el("span", { class: "file-info" }, el("span", { class: "file-name", text: file.name }),
+        el("small", { text: `PDF · ${(file.size / 1048576).toFixed(1)} MB` })));
+    const turn = el("div", {}, loadingNode("Reading the PDF and checking where it was published…"));
+    thread.append(bubble, turn);
+    scrollToBottom();
+    try {
+      const data = await api("/api/pdf", file);
+      turn.replaceChildren(renderPdfCard(data));
+      pdfName = file.name;
+      resetBtn.hidden = false;
+    } catch (err) {
+      bubble.remove();
+      turn.remove();
+      showError(err.message);
+    } finally {
+      if (!thread.children.length) main.classList.add("is-empty");
+      pdfFile.value = "";
+      setBusy(false);
+      input.focus();
+      scrollToBottom();
     }
   }
 
   async function submit() {
     const question = input.value.trim().replace(/\s+/g, " ");
-    const min = mode === "search" ? 5 : 3;
-    if (question.length < min) {
-      showError(`Enter at least ${min} characters.`);
+    if (busy) return;
+    if (!pdfName) return pdfFile.click();
+    if (question.length < 3) {
+      showError("Enter at least 3 characters.");
       input.focus();
       return;
     }
-    if (busy) return;
 
     showError("");
     main.classList.remove("is-empty");
@@ -392,8 +324,7 @@
     autosize();
     setBusy(true);
     try {
-      if (mode === "search") await runSearch(question);
-      else await runChat(question);
+      await runChat(question);
     } finally {
       if (!thread.children.length) main.classList.add("is-empty");
       autosize();
@@ -415,29 +346,34 @@
     input.focus();
   }));
 
-  modeEl.addEventListener("click", (e) => {
-    const btn = e.target.closest("button[data-mode]");
-    if (!btn || (btn.dataset.mode === "chat" && !hasResults)) return;
-    setMode(btn.dataset.mode);
-    input.focus();
+  pdfPick.addEventListener("click", () => pdfFile.click());
+  pdfFile.addEventListener("change", () => { if (pdfFile.files[0]) uploadPdf(pdfFile.files[0]); });
+  // Drop the PDF on the server too (its text is no longer kept for this session).
+  // keepalive: the request still completes while the page is being closed or reloaded.
+  const forgetPdf = () => fetch("/api/pdf", { method: "DELETE", headers: { "X-Session-Id": sessionId }, keepalive: true }).catch(() => {});
+  // A PDF lives only as long as the page that uploaded it: refresh or close forgets it on the server.
+  // ponytail: if this request is lost (browser crash), the server's 50-upload cap evicts the PDF later.
+  window.addEventListener("pagehide", () => { if (pdfName) forgetPdf(); });
+
+  pdfClear.addEventListener("click", () => {
+    forgetPdf();
+    pdfName = null;
+    refresh();
+    sendBtn.focus();
   });
 
   resetBtn.addEventListener("click", () => {
     thread.replaceChildren();
     main.classList.add("is-empty");
-    hasResults = false;
-    knownPapers = new Map();
-    topIds = new Set();
-    modeEl.hidden = true;
+    if (pdfName) forgetPdf();
+    pdfName = null;
     resetBtn.hidden = true;
-    $("#chips").hidden = false;
     input.value = "";
     autosize();
-    setMode("search");
+    refresh();
     showError("");
-    input.focus();
+    sendBtn.focus();
   });
 
-  setMode("search");
-  input.focus();
+  refresh();
 })();

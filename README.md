@@ -1,34 +1,34 @@
-# Zenshin — Research Paper Assistant
+# Zenshin — Paper PDF Verifier and Q&A
 
-A Python-only FastAPI app with a minimal built-in web UI (served at `/`): Tavily paper discovery (strict scholarly filter), transparent ranking (semantic embeddings + BM25 + Tavily score), diversified top-5 selection for RAG, Groq-powered two-pass question answering, and temporary in-memory analytics scoped per API session.
+A Python-only FastAPI app with a minimal built-in web UI (served at `/`). Upload a research paper's PDF to see where it was published (journal or conference, indexing, journal metrics, authors) and ask questions about it. Answers come only from the PDF.
 
-![Zenshin start screen](docs/screenshots/home.png)
+## Where was it published?
 
-## Features
+- The DOI is read from the PDF metadata (including XMP) and pages 1–2 (cover sheets push it to page 2), never from the reference list. Without a usable DOI, the title is searched.
+- Paper details (title, authors with ORCID and affiliations, journal or conference, ISSN, publisher, year) come from [OpenAlex](https://openalex.org), or from [Crossref](https://www.crossref.org) when OpenAlex has no record (very new papers, some regional journals). A record is accepted only if its registered title is printed on the PDF's first pages; a title-search match also needs an author's surname there. Otherwise the paper is shown as **Unverified**, with no guessed details.
+- Indexing: Scopus (with coverage years checked against the paper's year) needs `SCOPUS_API_KEY`. DOAJ and PubMed come from OpenAlex. IEEE Xplore is detected from the publisher or the `10.1109/` DOI prefix. A "?" always means not known (the lookup failed or returned nothing), never "no".
+- Journal metrics: **2-yr impact** (OpenAlex's 2-year mean citedness) and **h-index** come from OpenAlex (free, always shown for journals). **CiteScore** and **SJR** come from Scopus (`SCOPUS_API_KEY`). The official Journal Impact Factor is not shown: it is only available from Clarivate's paid Journal Citation Reports. "2-yr impact" applies the same formula to OpenAlex citation data. Preprint repositories such as arXiv get no journal metrics.
 
-- Search the web for academic-paper candidates using Tavily.
-- Strict filter: a candidate passes only if its host is a scholarly publisher/conference/preprint server (exact or sub-domain) or it contains an explicit DOI alongside paper-style context (journal/proceedings/preprint/volume/etc.). Blogs and social hosts are rejected to avoid false academic matches.
-- Finds the most relevant scholarly papers for each question (usually 10–40 pass the filter; `MAX_PAPERS`, default 50, is only an upper cap) and answers from the best 5.
-- Deduplication by URL and normalized title (publisher/host suffixes are ignored).
-- Rank using fastembed semantic similarity (cosine, `all-MiniLM-L6-v2` via ONNX, no PyTorch) combined with BM25 and Tavily's score:
-  `0.50 * semantic_embedding + 0.25 * BM25 + 0.25 * Tavily_score`
-  (falls back to TF-IDF embedding similarity if the model cannot load; ranking still works, just without semantic signal).
-  The model (~90 MB) is downloaded from Hugging Face on the first search and cached in the system temp folder (`fastembed_cache`). Set `EMBEDDING_MODEL` to use another fastembed model.
-- Top-5 selection is MMR-diversified: high-ranked papers are kept, but near-duplicates are dropped so the chosen five cover different aspects of the question.
-- RAG answers are two-pass: a strict grounded answer followed by a fact-check that strips unsupported claims. Citation audit: answers contain `verified`, `used_citations` and `invalid_citations` instead of an unconditional "verified" flag.
-- Answers are written in ASD-STE100 Simplified Technical English (short sentences, one idea each, active voice, simple words); both passes carry the STE rules and the fact-check pass also edits for STE.
-- Answers stream: `POST /api/chat/stream` returns newline-delimited JSON events (`meta`, `status` drafting/checking, `delta` text, then `done` with the full result or `error`). Only the fact-checked pass streams, so the text shown is the final checked text. `POST /api/chat` still returns the whole answer at once.
-- If the passages cannot support the answer, the assistant abstains ("The provided papers do not contain enough information to answer this.").
-- Track paper-link opens and display overall popularity analytics.
-- Search sessions are isolated: `POST /api/search` accepts an optional `X-Session-Id` header; RAG reads only the caller's last search.
+## Ask questions about the PDF (RAG)
+
+- Text comes from the PDF's text layer (pypdf). Tables are extracted with pdfplumber and kept whole, with their captions. Scanned pages with no text layer are OCR'd (first 10 pages, roughly 10–30 s per page on a CPU) when the optional OCR packages are installed (`requirements-ocr.txt`; too large for Vercel).
+- Retrieval: the reference list is removed, then passages are scored by keyword (BM25) and meaning (fastembed `all-MiniLM-L6-v2` embeddings, TF-IDF fallback) together. The abstract is always included, the text right after the best hit is kept so lists stay whole, and a passage that says "as Table N shows" brings Table N with it. Embeddings are cached per uploaded PDF, so follow-up questions are fast.
+- Answers are two-pass (Groq): a strict grounded answer, then a fact-check that strips unsupported claims. Behind the scenes the model tags each claim with the passage it comes from (`[S#]`); the fact-check and a citation audit use those tags, and the page hides them. The API result keeps them (`verified`, `used_citations`, `invalid_citations`). Partial answers say what the paper does not cover. If the PDF cannot support the answer, the assistant says so: "The PDF does not contain enough information to answer this."
+- Answers are written in ASD-STE100 Simplified Technical English and stream as they are checked.
+- **Clear PDF**, **New paper**, refreshing or closing the page delete the PDF's text from the server too.
 
 ## Important limitations
 
-1. Tavily is a web discovery service. The scholarly filter is strict but not infallible; retrieved papers still need verification at the source.
-2. Extracted full text may be only an abstract or snippet. The RAG assistant uses the text actually available.
-3. Semantic ranking is embedding-based relevance, not a guarantee of quality or correctness.
-4. The fact-check pass reduces but cannot eliminate hallucinations; `verified` is only set when the answer carries valid citations (or explicitly abstains).
-5. All data is in process memory. It disappears on restart. On Vercel, separate serverless instances may have separate memory, so analytics and history are not reliable persistent cross-user statistics.
+1. Uploads are capped at 20 MB, but Vercel caps request bodies at about 4.5 MB.
+2. The PDF file itself is never stored. Its extracted text lives only in process memory, for one page: refreshing or closing the page deletes it from the server (and the 50-upload cap is a backstop). On Vercel, separate instances have separate memory, so a request can reach an instance that does not hold the PDF.
+3. Figures (images) and equations are not interpreted; figure captions are.
+4. The fact-check pass reduces but cannot eliminate hallucinations; check claims against the cited passages.
+5. Groq's free tier allows about 200k tokens a day (roughly 28 questions) and back-to-back questions wait on its per-minute limit.
+
+## Getting the optional keys
+
+- `SCOPUS_API_KEY`: create a key at the [Elsevier Developer Portal](https://dev.elsevier.com) with your institutional email. The app uses the Serial Title API with the STANDARD view, which a normal key can use. Off campus, some fields may need an institutional token from your library.
+- `OPENALEX_EMAIL`: optional; your email for the OpenAlex and Crossref polite pools.
 
 ## Project structure
 
@@ -37,15 +37,14 @@ app/
   main.py
   config.py
   api/routes.py
-  services/tavily_search.py
-  services/paper_ranking.py
-  services/rag.py
+  services/pdf_text.py     # PDF text, tables, OCR
+  services/pdf_paper.py    # where it was published: OpenAlex, Crossref, Scopus
+  services/rag.py          # retrieval and two-pass answers
   storage/memory_store.py
+  static/                  # web UI
 tests/
-  test_ranking.py
-  test_backend.py
-research_search.py
 requirements.txt
+requirements-ocr.txt
 .env.example
 vercel.json
 ```
@@ -60,22 +59,17 @@ pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Open `.env` and add your actual keys:
-
-- `TAVILY_API_KEY`
-- `GROQ_API_KEY`
-
-Then run:
+Open `.env` and add `GROQ_API_KEY` (and any optional keys above). Then run:
 
 ```powershell
 python -m app.main
 ```
 
-FastAPI documentation is at http://127.0.0.1:8000/docs.
+Open http://127.0.0.1:8000. FastAPI documentation is at http://127.0.0.1:8000/docs.
 
-Or run the CLI, which asks for your research question and prints the ranked papers:
+Optional OCR for scanned PDFs:
 
 ```powershell
-py -3.12 research_search.py
+pip install -r requirements-ocr.txt
+pip install --no-deps rapidocr_onnxruntime==1.4.4
 ```
-
