@@ -48,7 +48,7 @@ def _fake_http(monkeypatch, routes):
 
 @pytest.fixture(autouse=True)
 def no_keys(monkeypatch):
-    for name in ("SCOPUS_API_KEY", "OPENALEX_EMAIL", "WOS_STARTER_API_KEY", "WOS_JOURNALS_API_KEY"):
+    for name in ("SCOPUS_API_KEY", "OPENALEX_EMAIL"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -73,8 +73,8 @@ def test_verified_doi_maps_openalex_record(monkeypatch):
     assert result["year"] == 2016
     assert result["authors"] == [{"name": "Kaiming He", "orcid": "https://orcid.org/0000-0001", "affiliations": ["Microsoft Research"]}]
     assert result["venue"] == {"name": "CVPR", "issn": ["1063-6919"], "publisher": "IEEE", "type": "conference"}
-    assert result["indexing"] == {"Scopus": None, "Web of Science": None, "DOAJ": False, "PubMed": True, "IEEE Xplore": True}
-    assert result["metrics"] == {"two_year_mean_citedness": None, "h_index": None, "citescore": None, "sjr": None, "jif": None}
+    assert result["indexing"] == {"Scopus": None, "DOAJ": False, "PubMed": True, "IEEE Xplore": True}
+    assert result["metrics"] == {"two_year_mean_citedness": None, "h_index": None, "citescore": None, "sjr": None}
 
 
 def test_cover_page_puts_title_and_doi_on_page_two(monkeypatch):
@@ -148,14 +148,14 @@ def test_same_title_records_disambiguated_by_venue_in_head(monkeypatch):
     assert unstamped["status"] == "unverified"
 
 
-@pytest.mark.parametrize("start, indexed", [("2010", True), ("2018", False)])
-def test_metrics_from_openalex_and_scopus(monkeypatch, start, indexed):
+@pytest.mark.parametrize("start, end, indexed", [("2010", "2024", True), ("2018", "2024", False), ("2001", "2001", True)])  # 2001-2001: bad end year, 2023 metrics
+def test_metrics_from_openalex_and_scopus(monkeypatch, start, end, indexed):
     monkeypatch.setenv("SCOPUS_API_KEY", "k")
     entry = {
         "citeScoreYearInfoList": {"citeScoreCurrentMetric": "12.3", "citeScoreCurrentMetricYear": "2023"},
         "SJRList": {"SJR": [{"@year": "2022", "$": "1.1"}, {"@year": "2023", "$": "1.5"}]},
         "coverageStartYear": start,
-        "coverageEndYear": "2024",
+        "coverageEndYear": end,
     }
     _fake_http(monkeypatch, {
         "works/doi:": (200, WORK),
@@ -179,31 +179,6 @@ def test_scopus_lookup_uses_api_key(monkeypatch, status, expected):
     result = pdf_paper.identify_paper({"head": HEAD, "meta_title": ""})
 
     assert result["indexing"]["Scopus"] is expected
-
-
-@pytest.mark.parametrize("reply, expected", [((200, {"metadata": {"total": 1}}), True), ((200, {"metadata": {"total": 0}}), False), ((500, None), None)])
-def test_web_of_science_via_starter_api(monkeypatch, reply, expected):
-    monkeypatch.setenv("WOS_STARTER_API_KEY", "k")
-    calls = _fake_http(monkeypatch, {"works/doi:": (200, WORK), "wos-starter/v1/documents": reply})
-
-    result = pdf_paper.identify_paper({"head": HEAD, "meta_title": ""})
-
-    assert result["indexing"]["Web of Science"] is expected
-    assert any("DO%3D%2210.1109%2Fcvpr.2016.90%22" in url and "db=WOS" in url for url in calls)
-
-
-def test_jif_from_wos_journals_api(monkeypatch):
-    monkeypatch.setenv("WOS_JOURNALS_API_KEY", "k")
-    _fake_http(monkeypatch, {
-        "works/doi:": (200, WORK),
-        "reports/year/2024": (200, {"metrics": {"impactMetrics": {"jif": "41.5"}}}),
-        "journals/CVPR": (200, {"issn": "1063-6919", "journalCitationReports": [{"year": 2023}, {"year": 2024}]}),
-        "wos-journals/v1/journals?": (200, {"hits": [{"id": "CVPR"}]}),
-    })
-
-    result = pdf_paper.identify_paper({"head": HEAD, "meta_title": ""})
-
-    assert result["metrics"]["jif"] == {"value": 41.5, "year": 2024}
 
 
 def test_network_failure_is_unverified_not_exception(monkeypatch):
@@ -244,3 +219,9 @@ def test_repository_venue_gets_no_journal_metrics(monkeypatch):
     result = pdf_paper.identify_paper({"head": HEAD, "meta_title": ""})
 
     assert result["metrics"]["two_year_mean_citedness"] is None and not any("sources/" in url for url in calls)
+
+
+def test_markup_in_registered_title_is_removed(monkeypatch):
+    marked = {**WORK, "title": "Deep <i>Residual</i> Learning for Image Recognition"}
+    _fake_http(monkeypatch, {"works/doi:": (200, marked)})
+    assert pdf_paper.identify_paper({"head": HEAD, "meta_title": ""})["title"] == TITLE

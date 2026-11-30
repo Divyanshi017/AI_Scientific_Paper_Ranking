@@ -1,4 +1,4 @@
-"""Identify an uploaded paper PDF from authoritative registries (OpenAlex, Crossref, Elsevier, Clarivate).
+"""Identify an uploaded paper PDF from authoritative registries (OpenAlex, Crossref, Elsevier Scopus).
 
 Precision first: a record is only reported as "verified" when its registered
 title is printed on the PDF's first pages. Everything else is unverified/unknown (None).
@@ -15,8 +15,6 @@ from datetime import date
 DOI_RE = re.compile(r'10\.\d{4,9}/[^\s"<>]+', re.I)
 OPENALEX = "https://api.openalex.org/"
 CROSSREF = "https://api.crossref.org/"
-WOS_STARTER = "https://api.clarivate.com/apis/wos-starter/v1/"
-WOS_JOURNALS = "https://api.clarivate.com/apis/wos-journals/v1/"
 
 
 def _get_json(url, headers=None):
@@ -157,7 +155,7 @@ def _scopus(issns, year):
     statuses = []
     for issn in issns if key else []:
         status, data = _get_json(
-            f"https://api.elsevier.com/content/serial/title/issn/{urllib.parse.quote(issn)}?view=ENHANCED",
+            f"https://api.elsevier.com/content/serial/title/issn/{urllib.parse.quote(issn)}?view=STANDARD",
             {"Accept": "application/json", "X-ELS-APIKey": key},
         )
         statuses.append(status)
@@ -169,43 +167,12 @@ def _scopus(issns, year):
         sjr_items = [sjr_items] if isinstance(sjr_items, dict) else sjr_items  # one-item lists arrive as a bare object
         sjrs = [m for m in (_metric(_dig(r, "$"), _dig(r, "@year")) for r in sjr_items) if m]
         start, end = _num(entry.get("coverageStartYear"), int), _num(entry.get("coverageEndYear"), int)
-        outside = bool(year) and ((start and year < start) or (end and year > end))
+        # The API's end year can be wrong (PLOS ONE: "2001-2001" next to a 2025 CiteScore), so a metric from the
+        # paper's year or later proves the title is still covered; the end year only counts without one.
+        latest = max((m["year"] for m in (citescore, *sjrs) if m), default=None)
+        outside = bool(year) and ((start and year < start) or (end and year > end and not (latest and latest >= year)))
         return not outside, citescore, max(sjrs, key=lambda m: m["year"], default=None)
     return (False if statuses and all(s == 404 for s in statuses) else None), None, None
-
-
-def _wos(doi):
-    """Web of Science Core Collection via the WoS Starter API: total hits for the DOI."""
-    key = os.getenv("WOS_STARTER_API_KEY")
-    if not key or not doi:
-        return None
-    query = urllib.parse.urlencode({"q": f'DO="{doi}"', "db": "WOS", "limit": 1})
-    status, data = _get_json(WOS_STARTER + "documents?" + query, {"X-ApiKey": key})
-    # ponytail: only a 200 with metadata.total counts; a 404 may mean "no record" or a bad URL, so it stays unknown.
-    total = _num(_dig(data, "metadata", "total"), int) if status == 200 else None
-    return None if total is None else total > 0
-
-
-def _jif(issns):
-    """Latest official Journal Impact Factor via the WoS Journals API (models: clarivate/wosjournals-python-client)."""
-    key = os.getenv("WOS_JOURNALS_API_KEY")
-    for issn in issns if key else []:
-        headers = {"X-ApiKey": key}
-        _, found = _get_json(WOS_JOURNALS + "journals?" + urllib.parse.urlencode({"q": issn, "limit": 1}), headers)
-        journal_id = _dig(found, "hits", 0, "id")  # ponytail: top hit only; a miss on it is "unknown", not a deeper search
-        if not journal_id:
-            continue
-        path = WOS_JOURNALS + "journals/" + urllib.parse.quote(str(journal_id))
-        _, record = _get_json(path, headers)
-        # `q` is free text: keep the hit only if the journal record carries this very ISSN.
-        if issn.upper() not in [str(_dig(record, k)).upper() for k in ("issn", "eIssn")]:
-            continue
-        years = [y for y in (_num(_dig(r, "year"), int) for r in _dig(record, "journalCitationReports") or []) if y]
-        if not years:
-            return None
-        _, report = _get_json(f"{path}/reports/year/{max(years)}", headers)
-        return _metric(_dig(report, "metrics", "impactMetrics", "jif"), max(years))
-    return None
 
 
 def _result(status, reason, work=None, title=None):
@@ -233,7 +200,7 @@ def _result(status, reason, work=None, title=None):
         "status": status,
         "reason": reason,
         "source": work.get("_registry", "OpenAlex") if work else None,
-        "title": work.get("title") or title,
+        "title": re.sub(r"<[^>]+>", "", work.get("title") or title or "") or None,  # registries mark up titles: <i>E. coli</i>
         "doi": doi,
         "year": year,
         "type": work.get("type"),
@@ -248,7 +215,6 @@ def _result(status, reason, work=None, title=None):
         "venue": venue,
         "indexing": {
             "Scopus": scopus,
-            "Web of Science": _wos(doi),
             "DOAJ": source.get("is_in_doaj") if source else None,
             "PubMed": bool(work["ids"].get("pmid")) if isinstance(work.get("ids"), dict) else None,
             "IEEE Xplore": ieee,
@@ -258,7 +224,6 @@ def _result(status, reason, work=None, title=None):
             "h_index": h_index,
             "citescore": citescore,
             "sjr": sjr,
-            "jif": _jif(issns),
         },
         "checked_at": date.today().isoformat(),
     }

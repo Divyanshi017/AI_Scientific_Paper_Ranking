@@ -1,17 +1,20 @@
-﻿import re
+﻿import os
+import re
 from collections.abc import Iterator
 
+import numpy as np
 from groq import Groq
 from rank_bm25 import BM25Okapi
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.preprocessing import normalize
 
 from app.config import GROQ_API_KEY, GROQ_MODEL
-from app.services.paper_ranking import _vectors
-from app.storage.memory_store import get_latest_search, get_pdf
+from app.storage.memory_store import get_pdf
 
 PDF_PASSAGES = 16  # chunk budget, ~2,800 words of the paper per question (Groq free tier: ~1 question/minute)
 
 
-ABSTAIN = "The provided papers do not contain enough information to answer this."
+ABSTAIN = "The PDF does not contain enough information to answer this."
 
 # ASD-STE100 Simplified Technical English: the main writing rules, condensed for the model.
 STE_RULES = (
@@ -73,6 +76,33 @@ def _chunk_text(text: str, chunk_size: int = 180, overlap: int = 35) -> list[str
     return chunks
 
 
+_embedder = None
+_embedder_loaded = False
+_EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+
+
+def _vectors(texts: list[str]) -> tuple[np.ndarray, bool]:
+    """Normalized vectors and whether semantic embeddings were used: fastembed (lazy) -> TF-IDF -> zeros. Never raises."""
+    global _embedder, _embedder_loaded
+    if not _embedder_loaded:
+        _embedder_loaded = True
+        try:
+            from fastembed import TextEmbedding
+            _embedder = TextEmbedding(model_name=_EMBED_MODEL)
+        except Exception:
+            _embedder = None
+    if _embedder is not None:
+        try:
+            return normalize(np.asarray(list(_embedder.embed(texts)), dtype=float)), True
+        except Exception:
+            pass
+    try:
+        matrix = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), max_features=3000).fit_transform(texts)
+        return normalize(matrix).toarray().astype(float), False
+    except Exception:
+        return np.zeros((len(texts), 1), dtype=float), False
+
+
 def _groq_client() -> Groq:
     return Groq(api_key=GROQ_API_KEY)
 
@@ -130,31 +160,8 @@ def _audit_citations(answer: str, max_sources: int) -> dict:
     }
 
 
-def prepare_answer(question: str, session_id: str | None = None) -> dict:
-    """Pick the passages for a question. Raises ValueError/RuntimeError before any model call."""
-    if not GROQ_API_KEY:
-        raise RuntimeError("GROQ_API_KEY is missing. Add it to your .env file.")
-
-    latest = get_latest_search(session_id)
-    if not latest or not latest.get("papers"):
-        raise ValueError("Search for papers first. The current session has no selected papers.")
-
-    chunks = []
-    for paper in latest["papers"][:5]:
-        source_text = paper.get("full_text") or paper.get("abstract") or ""
-        for chunk in _chunk_text(source_text):
-            chunks.append({
-                "paper_id": paper["paper_id"],
-                "title": paper["title"],
-                "url": paper["url"],
-                "text": chunk,
-            })
-
-    return _context(question, chunks)
-
-
 def prepare_pdf_answer(question: str, session_id: str | None = None) -> dict:
-    """Like prepare_answer, but over the PDF this session uploaded."""
+    """Pick the passages of this session's uploaded PDF. Raises ValueError/RuntimeError before any model call."""
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is missing. Add it to your .env file.")
 
@@ -169,7 +176,7 @@ def prepare_pdf_answer(question: str, session_id: str | None = None) -> dict:
         {"paper_id": "pdf", "title": title, "url": url, "text": chunk}
         for chunk in _pdf_chunks(_strip_references(doc["text"]))
     ]
-    return _context(question, chunks, k=PDF_PASSAGES, semantic=True, cache=doc)
+    return _context(question, chunks, k=PDF_PASSAGES, cache=doc)
 
 
 TABLE_BLOCK = re.compile(r"(\[Table[^\]\n]*\]\n(?:\|.*\|(?:\n|$))+)")
@@ -206,22 +213,23 @@ def _cosine(question: str, texts: list[str], cache: dict | None):
     return vectors[1:] @ vectors[0]
 
 
-def _context(question: str, chunks: list[dict], k: int = 6, semantic: bool = False, cache: dict | None = None) -> dict:
+def _context(question: str, chunks: list[dict], k: int = PDF_PASSAGES, cache: dict | None = None) -> dict:
     """Select the best passages for the question and build the answer context.
 
-    Web search: BM25 top k. PDF (semantic=True): BM25 + embedding similarity, the opening chunk
-    (abstract) always kept, passages returned in document order so lists and sections stay coherent.
+    BM25 + embedding similarity, the opening chunk (abstract) always kept, passages returned in
+    document order so lists and sections stay coherent. A document of k chunks or fewer goes in whole.
     """
     if not chunks:
-        raise ValueError("No readable paper text is available for RAG.")
+        raise ValueError("No readable text was found in the PDF.")
 
     query_tokens = _tokens(question)
     if not query_tokens:
         raise ValueError("Enter a question with at least 3 meaningful words.")
 
-    bm25 = BM25Okapi([_tokens(item["text"]) for item in chunks])
-    scores = bm25.get_scores(query_tokens)
-    if semantic and len(chunks) > k:
+    if len(chunks) <= k:
+        selected = chunks
+    else:
+        scores = BM25Okapi([_tokens(item["text"]) for item in chunks]).get_scores(query_tokens)
         cosine = _cosine(question, [item["text"] for item in chunks], cache)
         spread = (scores.max() - scores.min()) or 1.0
         scores = 0.5 * (scores - scores.min()) / spread + 0.5 * cosine
@@ -241,29 +249,11 @@ def _context(question: str, chunks: list[dict], k: int = 6, semantic: bool = Fal
         cited = {n for i in hits for n in re.findall(r"\bTable\s+(\d+)\b", chunks[i]["text"])}
         picked |= {i for i, item in enumerate(chunks) if (m := re.match(r"\[Table (\d+),", item["text"])) and m.group(1) in cited}
         selected = [chunks[idx] for idx in sorted(picked)]
-    else:
-        top_indices = sorted(range(len(scores)), key=lambda idx: scores[idx], reverse=True)[:k]
-        # A short document fits whole; BM25 idf goes negative there (terms in every chunk), so don't filter it.
-        selected = chunks if len(chunks) <= k else [chunks[idx] for idx in top_indices if scores[idx] > 0]
-
-    if not selected:
-        raise ValueError(
-            "I could not find matching passages in the available paper text. "
-            "The source pages may only provide short snippets or abstracts."
-        )
-
-    sources = []
-    seen_sources = set()
-    for item in selected:
-        if item["paper_id"] not in seen_sources:
-            sources.append({"paper_id": item["paper_id"], "title": item["title"], "url": item["url"]})
-            seen_sources.add(item["paper_id"])
 
     return {
         "question": question,
         "selected": selected,
         "context": _passages_block(selected),
-        "sources": sources,
         # citations[i] is the paper behind passage [S{i+1}] in the answer.
         "citations": [
             {"paper_id": item["paper_id"], "title": item["title"], "url": item["url"]}
@@ -294,9 +284,8 @@ def _result(ctx: dict, draft: str, verified: str) -> dict:
     audit = _audit_citations(final, len(ctx["selected"]))
 
     content_note = (
-        "Two-pass grounding: answers use the retrieved paper text, then a fact-check pass against the same "
-        "passages. Answers are written in ASD-STE100 Simplified Technical English. "
-        "A source may provide only an abstract or partial text."
+        "Two-pass grounding: answers use passages from the uploaded PDF, then a fact-check pass against the "
+        "same passages. Answers are written in ASD-STE100 Simplified Technical English."
     )
     if not audit["verified"] and not audit["abstains"]:
         content_note += (
@@ -309,7 +298,6 @@ def _result(ctx: dict, draft: str, verified: str) -> dict:
         "draft_answer": draft if verified != draft else None,
         "model": GROQ_MODEL,
         "writing_standard": "ASD-STE100",
-        "sources": ctx["sources"],
         "citations": ctx["citations"],
         "retrieved_passages": len(ctx["selected"]),
         "verified": audit["verified"],
@@ -318,15 +306,6 @@ def _result(ctx: dict, draft: str, verified: str) -> dict:
         "abstains": audit["abstains"],
         "content_note": content_note,
     }
-
-
-def answer_from_papers(question: str, session_id: str | None = None) -> dict:
-    ctx = prepare_answer(question, session_id)
-    client = _groq_client()
-    # Pass 1: strict answer grounded in the passages. Pass 2: fact-check and STE edit.
-    draft = _ask(client, _draft_messages(ctx), temperature=0.1, max_tokens=2500)
-    verified = _ask(client, _verify_messages(ctx, draft), temperature=0.0, max_tokens=2500)
-    return _result(ctx, draft, verified)
 
 
 def stream_answer_events(ctx: dict) -> Iterator[dict]:
@@ -348,4 +327,7 @@ def stream_answer_events(ctx: dict) -> Iterator[dict]:
 
         yield {"type": "done", **_result(ctx, draft, "".join(pieces).strip())}
     except Exception as error:  # surfaced to the client; the HTTP status is already 200 once streaming starts
-        yield {"type": "error", "message": f"RAG request failed: {error}"}
+        if "rate_limit" in str(error) or "429" in str(error):  # Groq's raw text includes the org id and token counts
+            yield {"type": "error", "message": "The AI service is at its usage limit. Try again in a few minutes."}
+        else:
+            yield {"type": "error", "message": f"RAG request failed: {error}"}

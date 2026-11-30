@@ -97,5 +97,5 @@ def test_pdf_hit_citing_a_table_brings_the_table(monkeypatch):
     texts[3] = "As Table 2 shows, the fabrication share is highest in geography."
     texts[25] = "[Table 2, page 4: Shares]\n| Study | Field | % |\n| Day | Geography | 94 |"
     chunks = [{"paper_id": "pdf", "title": "t", "url": "", "text": t} for t in texts]
-    selected = rag._context("which field has the highest fabrication share", chunks, k=4, semantic=True)["selected"]
+    selected = rag._context("which field has the highest fabrication share", chunks, k=4)["selected"]
     assert texts[25] in [c["text"] for c in selected]
